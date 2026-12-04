@@ -11,9 +11,9 @@ from urllib.parse import quote_plus, urlsplit
 
 import aiohttp
 
-from losint.config import Config, validate_api_key
-from losint.modules.base import DEFAULT_TIMEOUT
-from losint.modules.dorks import _ddg_dork_search, _serpapi_dork_search
+from losint.config import Config, redact_secrets, validate_api_key
+from losint.modules.base import is_public_ip_address, verify_public_hostname
+from losint.modules.dorks import search_public_mentions
 from losint.modules.phone import investigate_phone, normalize_phone
 
 
@@ -90,14 +90,25 @@ def validate_base_url(value: str) -> str:
         raise ValueError("Введите HTTPS-адрес API.")
     try:
         url = urlsplit(value)
+        host = (url.hostname or "").lower().rstrip(".")
         if (
-            url.scheme != "https" or not url.hostname or url.username is not None
+            url.scheme != "https" or not host or url.username is not None
             or url.query or url.fragment or "\\" in value or url.port == 0
             or url.path.endswith("/chat/completions")
+            or host == "localhost" or host.endswith((".local", ".localhost", ".internal"))
         ):
             raise ValueError
     except ValueError:
-        raise ValueError("Укажите базовый HTTPS-адрес API без /chat/completions.") from None
+        raise ValueError("Укажите публичный базовый HTTPS-адрес API без /chat/completions.") from None
+    try:
+        # Reject private/loopback IP literals immediately
+        import ipaddress
+        ipaddress.ip_address(host)
+        if not is_public_ip_address(host):
+            raise ValueError("Локальные и внутренние IP-адреса для API провайдера запрещены.")
+    except ValueError as exc:
+        if "запрещены" in str(exc):
+            raise
     return value
 
 
@@ -172,11 +183,22 @@ async def complete(
         if connection.provider == "deepseek":
             payload["thinking"] = {"type": "disabled"}
 
+    spec = PROVIDERS[connection.provider]
+    if connection.provider == "custom":
+        parsed_custom = urlsplit(connection.base_url)
+        try:
+            await verify_public_hostname(parsed_custom.hostname or "", parsed_custom.port or 443)
+        except ValueError as exc:
+            raise AIError(str(exc)) from None
+        endpoint_url = connection.base_url + path
+    else:
+        endpoint_url = spec.base_url + path
+
     try:
         timeout = aiohttp.ClientTimeout(total=65, connect=10)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
-                connection.base_url + path, headers=headers, json=payload, allow_redirects=False
+                endpoint_url, headers=headers, json=payload, allow_redirects=False
             ) as response:
                 if response.status in (401, 403):
                     raise AIError("Провайдер отклонил ключ или у ключа нет доступа к модели.")
@@ -186,20 +208,26 @@ async def complete(
                     raise AIError("Превышен лимит запросов или токенов у провайдера.")
                 if response.status != 200:
                     raise AIError(f"Ошибка провайдера HTTP {response.status}. Проверьте адрес и имя модели.")
-                data = await response.json(content_type=None)
-        if native_claude:
-            content = "\n".join(part["text"] for part in data["content"] if part.get("type") == "text")
-        else:
-            content = data["choices"][0]["message"]["content"]
-        if not isinstance(content, str) or not content.strip():
-            raise AIError("Модель вернула пустой ответ.")
-        return content.strip()
+                try:
+                    data = await response.json(content_type=None)
+                except ValueError:
+                    raise AIError("Провайдер вернул некорректный JSON.") from None
     except asyncio.TimeoutError:
         raise AIError("Истекло время ожидания ответа от провайдера.") from None
     except (aiohttp.ClientError, OSError):
         raise AIError("Не удалось подключиться к API провайдера.") from None
-    except (ValueError, KeyError, IndexError, AttributeError, TypeError):
+
+    try:
+        if native_claude:
+            content = "\n".join(part["text"] for part in data["content"] if part.get("type") == "text")
+        else:
+            content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
         raise AIError("Провайдер вернул ответ в неизвестном формате.") from None
+
+    if not isinstance(content, str) or not content.strip():
+        raise AIError("Модель вернула пустой ответ.")
+    return content.strip()
 
 
 def _short_text(text: str, limit: int) -> str:
@@ -306,48 +334,7 @@ def _public_request(message: str) -> tuple[str, list[str]] | None:
     return None
 
 
-def _search_matches(hits: list[dict[str, str]]) -> list[dict[str, str]]:
-    matches = []
-    seen = set()
-    for hit in hits:
-        title = hit.get("title")
-        link = hit.get("link")
-        if not isinstance(title, str) or not title.strip() or not isinstance(link, str) or link in seen:
-            continue
-        try:
-            url = urlsplit(link)
-        except ValueError:
-            continue
-        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
-            continue
-        seen.add(link)
-        matches.append({"title": title[:200], "url": link})
-    return matches
-
-
-async def _public_mentions(phrases: list[str], cfg: Config) -> dict[str, Any]:
-    links = []
-    for index, query in enumerate(phrases, start=1):
-        encoded = quote_plus(query)
-        suffix = f" · запрос {index}" if len(phrases) > 1 else ""
-        links.extend([
-            {"title": f"Google{suffix}", "url": f"https://www.google.com/search?q={encoded}"},
-            {"title": f"DuckDuckGo{suffix}", "url": f"https://duckduckgo.com/?q={encoded}"},
-        ])
-    queries = [(f"Запрос {index}", query) for index, query in enumerate(phrases, start=1)]
-    source = "DuckDuckGo"
-    async with aiohttp.ClientSession(timeout=DEFAULT_TIMEOUT) as session:
-        result = await _ddg_dork_search(session, queries)
-        matches = _search_matches(result["data"]["Найденные результаты"])
-        if not matches and cfg.has("SERPAPI_API_KEY"):
-            source = "Google через SerpAPI"
-            result = await _serpapi_dork_search(session, queries, cfg)
-            matches = _search_matches(result["data"].get("Результаты", []))
-    if matches:
-        summary = f"{source} · запросов — {len(phrases)} · ссылок из выдачи — {len(matches)}."
-    else:
-        summary = "Автоматический поиск не вернул ссылок. Тот же запрос можно открыть вручную."
-    return {"mentions": summary, "matches": matches, "links": links, "queries": phrases}
+_public_mentions = search_public_mentions
 
 
 async def phone_report(message: str, cfg: Config) -> dict[str, Any] | None:
@@ -361,15 +348,16 @@ async def phone_report(message: str, cfg: Config) -> dict[str, Any] | None:
     search_data: dict[str, Any] = {"mentions": None, "matches": [], "links": []}
     if _MENTIONS.search(message):
         query = f'"{phone}" OR "{phone[1:]}"'
-        results, search_data = await asyncio.gather(investigate_phone(phone, cfg), _public_mentions([query], cfg))
+        results, search_data = await asyncio.gather(investigate_phone(phone, cfg), search_public_mentions([query], cfg))
     else:
         results = await investigate_phone(phone, cfg)
     checks = [
         {
             "source": result["source"],
             "status": result["status"],
+            "error": result.get("error"),
             "data": {
-                label: value for label, value in result["data"].items()
+                label: value for label, value in (result.get("data") or {}).items()
                 if label not in ("Имя (если найдено)", "Примечание")
             },
         }
@@ -387,11 +375,11 @@ async def chat_turn(
         public = _public_request(previous)
     if public:
         topic, phrases = public
-        report = {"name": topic, "checks": [], **await _public_mentions(phrases, cfg)}
+        report = {"name": topic, "checks": [], **await search_public_mentions(phrases, cfg)}
         if not report["matches"]:
             return {
                 "reply": {
-                    "summary": "Автопоиск не вернул ссылок. Ниже есть те же запросы для ручной проверки.",
+                    "summary": report.get("mentions") or "Автопоиск не вернул ссылок. Ниже есть те же запросы для ручной проверки.",
                     "findings": [], "limits": [],
                 },
                 "report": report,
@@ -408,7 +396,8 @@ async def chat_turn(
     if report is not None:
         context = {name: value for name, value in report.items() if name not in ("links", "matches")}
         context["match_titles"] = [item["title"] for item in report["matches"]]
-        content += "\n\nДанные LOsint (JSON)\n" + json.dumps(context, ensure_ascii=False)
+        safe_context = redact_secrets(context, cfg.all_secret_values())
+        content += "\n\nДанные LOsint (JSON)\n" + json.dumps(safe_context, ensure_ascii=False)
     messages = [*history, {"role": "user", "content": content}]
     try:
         reply = await complete(connection, SYSTEM_PROMPT, messages)

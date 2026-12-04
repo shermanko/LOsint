@@ -28,7 +28,7 @@
         </div>
       </div>
       <div class="search-panel">
-        <div id="categories" role="group" aria-label="Категория поиска" class="categories"></div>
+        <div id="categories" role="group" aria-label="Режим поиска" class="categories"></div>
         <form id="search-form" role="search">
           <label id="target-label" class="sr-only" for="target">Поисковый запрос</label>
           <div class="search-field">
@@ -37,17 +37,47 @@
               aria-describedby="instruction" required disabled>
             <button id="search-button" class="primary" type="submit" disabled>Найти</button>
           </div>
+          <div id="dorks-preset-wrap" class="dorks-preset" hidden>
+            <label for="dorks-preset">Набор дорков:</label>
+            <select id="dorks-preset"></select>
+          </div>
+          <div id="detect-bar" class="detect-bar" hidden>
+            <div id="detect-summary" class="detect-summary"></div>
+            <div id="type-overrides" class="type-overrides" role="group" aria-label="Исправить тип запроса"></div>
+            <ol id="chain-steps" class="chain-steps" hidden></ol>
+          </div>
           <p id="instruction" class="hint"></p>
         </form>
         <p id="search-status" class="notice" role="status"></p>
+        <section id="progress-panel" class="progress-panel" aria-label="Ход проверки источников" hidden>
+          <h3>Ход проверки источников</h3>
+          <ul id="progress-list" class="progress-list"></ul>
+        </section>
       </div>
       <section id="report" aria-labelledby="result-title" hidden>
         <div class="report-header">
           <h2 id="result-title">Результаты</h2>
-          <button id="save-report" class="secondary" type="button">Сохранить JSON</button>
+          <button id="save-report" class="secondary" type="button">Сохранить HTML и JSON</button>
         </div>
         <p id="export-status" class="notice" role="status"></p>
-        <div id="results"></div>
+        <div id="report-summary" class="summary-grid"></div>
+        <section id="facts-section" class="report-block" hidden>
+          <h3>Найденные факты</h3>
+          <div id="facts-list"></div>
+        </section>
+        <section id="conflicts-section" class="report-block" hidden>
+          <h3>Несовпадающие данные (не подтверждены)</h3>
+          <p class="hint">Разные источники вернули отличающиеся значения. Они показаны рядом для ручной оценки.</p>
+          <div id="conflicts-list"></div>
+        </section>
+        <section id="sources-section" class="report-block">
+          <h3>Источники и исходные ответы</h3>
+          <div id="results"></div>
+        </section>
+        <section id="limitations-section" class="report-block" hidden>
+          <h3>Ограничения и ошибки</h3>
+          <div id="limitations-list"></div>
+        </section>
       </section>
     </div>
     <section id="chat-view" class="chat-view" aria-labelledby="chat-title" hidden>
@@ -78,11 +108,12 @@
       <button type="button" class="secondary" id="close-settings">Закрыть</button>
     </div>
     <details class="settings-section" id="key-settings" name="settings-panel" open>
-      <summary>API-ключи поиска</summary>
+      <summary>API-ключи</summary>
       <form id="key-form">
         <label for="key-service">Сервис</label>
         <select id="key-service"></select>
-        <p class="hint"><span id="key-state"></span> · <a id="key-link" target="_blank" rel="noreferrer">Получить ключ</a></p>
+        <p id="key-desc" class="hint"></p>
+        <p class="hint"><span id="key-state"></span> · <a id="key-link" href="#" target="_blank" rel="noopener noreferrer">Получить ключ</a></p>
         <label for="osint-key">Новый API-ключ</label>
         <input id="osint-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096">
         <p id="key-status" class="notice" role="status"></p>
@@ -115,16 +146,20 @@
         </div>
       </form>
     </details>
-    <details class="settings-section" name="settings-panel">
-      <summary>Экспорт JSON</summary>
+    <details class="settings-section" id="general-settings" name="settings-panel">
+      <summary>Отчёты и ход поиска</summary>
       <form id="settings-form">
-        <label for="directory">Папка для JSON</label>
+        <label for="directory">Папка отчётов (HTML + JSON)</label>
         <input id="directory" type="text" spellcheck="false" autocomplete="off" maxlength="4096"
           aria-describedby="directory-hint">
         <p class="hint" id="directory-hint">Пустое поле возвращает папку exports.</p>
+        <label class="checkbox-row" for="show-search-progress">
+          <input id="show-search-progress" type="checkbox">
+          <span>Показывать подробный ход проверки каждого источника в реальном времени</span>
+        </label>
         <p id="settings-status" class="notice" role="status"></p>
         <div class="dialog-actions">
-          <button type="submit" class="primary" id="save-settings">Сохранить</button>
+          <button type="submit" class="primary" id="save-settings">Сохранить настройки</button>
         </div>
       </form>
     </details>

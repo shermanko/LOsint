@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import ctypes
 import os
 import shutil
@@ -10,7 +11,9 @@ import sys
 from typing import Any
 
 from losint import __version__
+from losint.modules.base import progress_scope
 from losint.ui.logo import render_logo
+from losint.workflow import analyze_results
 from losint.ui.theme import (
     ACCENT,
     BADGE_ACTIVE,
@@ -74,8 +77,6 @@ def get_term_size() -> tuple[int, int]:
 
 def clear_screen() -> None:
     """Clear the viewport and scrollback with the graphite background."""
-    if os.name == "nt":
-        os.system("cls")
     sys.stdout.write(f"{RESET}{BG_BLACK}{BRIGHT}\033[3J\033[2J\033[H")
     sys.stdout.flush()
 
@@ -169,39 +170,126 @@ def prompt_centered(label: str) -> str:
 
 
 async def run_with_spinner(label: str, coro: Any) -> Any:
-    """Run an async coroutine with a progress spinner."""
+    """Run an async coroutine with a progress spinner without swallowing CancelledError."""
     frames = ["[■□□□□]", "[□■□□□]", "[□□■□□]", "[□□□■□]", "[□□□□■]", "[□□□■□]", "[□□■□□]", "[□■□□□]"]
     cols, _ = get_term_size()
     w = content_width(cols)
     margin = " " * max(0, (cols - w) // 2)
-    done = False
+    stop_event = asyncio.Event()
 
     async def _spin() -> None:
         idx = 0
-        while not done:
+        while not stop_event.is_set():
             frame = frames[idx % len(frames)]
             sys.stdout.write(
                 f"\r{margin}{ACCENT}{frame}{RESET}{BG_BLACK} {SILVER}{label}{GRAY} ...   {RESET}{BG_BLACK}"
             )
             sys.stdout.flush()
             idx += 1
-            await asyncio.sleep(0.1)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=0.1)
 
     spinner_task = asyncio.create_task(_spin())
     try:
         result = await coro
     finally:
-        done = True
-        spinner_task.cancel()
-        try:
-            await spinner_task
-        except asyncio.CancelledError:
-            pass
+        stop_event.set()
+        await spinner_task
         sys.stdout.write(
             f"\r{margin}{ACCENT}[■■■■■]{RESET}{BG_BLACK} {WHITE}{BOLD}{label} — готово!{' ' * 16}{RESET}{BG_BLACK}\n"
         )
         sys.stdout.flush()
     return result
+
+
+async def run_with_live_progress(label: str, coro: Any) -> Any:
+    """Run an async OSINT coroutine while rendering real-time per-source progress."""
+    cols, rows = get_term_size()
+    w = content_width(cols)
+    margin = " " * max(0, (cols - w) // 2)
+    is_tty = sys.stdout.isatty()
+    max_visible = max(6, rows - 8)
+
+    order: list[str] = []
+    states: dict[str, dict[str, Any]] = {}
+    rendered_lines = 0
+
+    state_badges = {
+        "queued": f"{DARK_GRAY}[в очереди]   {RESET}{BG_BLACK}",
+        "running": f"{ACCENT}[проверяется] {RESET}{BG_BLACK}",
+        "ok": f"{BADGE_ACTIVE} НАЙДЕНО {RESET}{BG_BLACK}    ",
+        "not_found": f"{BADGE_MUTED} НЕТ ДАННЫХ {RESET}{BG_BLACK} ",
+        "no_key": f"{BADGE_MUTED} НУЖЕН КЛЮЧ {RESET}{BG_BLACK} ",
+        "error": f"{BADGE_MUTED} ОШИБКА {RESET}{BG_BLACK}     ",
+    }
+
+    sys.stdout.write(f"{margin}{WHITE}{BOLD}{label}{RESET}{BG_BLACK}\n")
+    sys.stdout.flush()
+
+    def _format_event_line(key: str) -> str:
+        ev = states[key]
+        st = ev["state"]
+        badge = state_badges.get(st, f"{GRAY}[{st}]{RESET}{BG_BLACK} ")
+        src = sanitize_single_line(ev["source"])
+        target_suffix = (
+            f" ({sanitize_single_line(ev['target'])})"
+            if ev.get("target") and ev["target"] not in label
+            else ""
+        )
+        ms = f" · {ev['duration_ms']} мс" if isinstance(ev.get("duration_ms"), int) and st not in ("queued", "running") else ""
+        detail = f" — {sanitize_single_line(ev['detail'])[:64]}" if st == "error" and ev.get("detail") else ""
+        line = f"{margin}  {badge} {WHITE}{src}{GRAY}{target_suffix}{ms}{detail}{RESET}{BG_BLACK}"
+        return line
+
+    def _select_visible_keys() -> list[str]:
+        if len(order) <= max_visible:
+            return order
+        # Prioritize running items, then most recently updated items, keeping stable order
+        running_keys = [k for k in order if states[k]["state"] == "running"]
+        other_keys = [k for k in order if states[k]["state"] != "running"]
+        keep = set(running_keys[:max_visible] + other_keys[-(max_visible - min(len(running_keys), max_visible)):])
+        return [k for k in order if k in keep][:max_visible]
+
+    def _on_event(event: dict[str, Any]) -> None:
+        nonlocal rendered_lines
+        key = f"{event.get('stage', '')}|{event.get('target', '')}|{event['source']}"
+        if key not in states:
+            order.append(key)
+        states[key] = event
+
+        if not is_tty:
+            st = event["state"]
+            label_txt = event.get("label") or st
+            src = sanitize_single_line(event["source"])
+            target_suffix = (
+                f" ({sanitize_single_line(event['target'])})"
+                if event.get("target") and event["target"] not in label
+                else ""
+            )
+            ms = f" ({event['duration_ms']} мс)" if isinstance(event.get("duration_ms"), int) and st not in ("queued", "running") else ""
+            sys.stdout.write(f"  [{label_txt}] {src}{target_suffix}{ms}\n")
+            sys.stdout.flush()
+            return
+
+        if rendered_lines > 0:
+            sys.stdout.write(f"\033[{rendered_lines}A")
+
+        visible = _select_visible_keys()
+        lines_out = [_format_event_line(k) for k in visible]
+        if len(order) > len(visible):
+            done_cnt = sum(1 for k in order if states[k]["state"] not in ("queued", "running"))
+            run_cnt = sum(1 for k in order if states[k]["state"] == "running")
+            lines_out.append(
+                f"{margin}  {DARK_GRAY}Всего шагов: {len(order)} · Выполнено: {done_cnt} · Проверяется: {run_cnt}{RESET}{BG_BLACK}"
+            )
+
+        for row in lines_out:
+            sys.stdout.write(f"\r\033[K{row}\n")
+        rendered_lines = len(lines_out)
+        sys.stdout.flush()
+
+    with progress_scope(_on_event):
+        return await coro
 
 
 def format_value(val: Any, max_len: int = 86) -> str:
@@ -252,25 +340,58 @@ def _format_record_row(sub: dict[str, Any], inner: int) -> str:
 
 
 def render_scan_results(category_title: str, target: str, results: list[dict[str, Any]]) -> None:
-    """Display all OSINT tool outputs in structured panels."""
+    """Display OSINT summary, merged facts, conflicts, source outputs, and limitations."""
     cols, _ = get_term_size()
     w = content_width(cols)
     inner = w - 4
 
-    ok_count = sum(1 for r in results if r.get("status") == "ok")
-    skip_count = sum(1 for r in results if r.get("status") == "no_key")
-    err_count = sum(1 for r in results if r.get("status") in ("error", "not_found"))
+    checks = [r for r in results if r.get("kind") != "plan"]
+    ok_count = sum(1 for r in checks if r.get("status") == "ok")
+    empty_count = sum(1 for r in checks if r.get("status") == "not_found")
+    skip_count = sum(1 for r in checks if r.get("status") == "no_key")
+    err_count = sum(1 for r in checks if r.get("status") == "error")
+    facts, conflicts = analyze_results(results, default_target=target)
 
     summary_line = (
         f"{WHITE}{BOLD}Цель:{RESET}{BG_BLACK} {WHITE}{sanitize_single_line(target)}   "
         f"{DARK_GRAY}│   "
-        f"{WHITE}Найдено источников: {BOLD}{ok_count}{RESET}{BG_BLACK}   "
-        f"{GRAY}Без ключа: {skip_count}   "
-        f"{DARK_GRAY}Нет данных/ошибки: {err_count}"
+        f"{WHITE}Найдено: {BOLD}{ok_count}{RESET}{BG_BLACK}   "
+        f"{GRAY}Нет данных: {empty_count}   "
+        f"{GRAY}Нужен ключ: {skip_count}   "
+        f"{DARK_GRAY}Ошибки: {err_count}   "
+        f"{WHITE}Расхождения: {len(conflicts)}"
     )
     print()
     print_box(f"РЕЗУЛЬТАТЫ · {category_title.upper()}", [summary_line], width=w)
     print()
+
+    # Highlight multi-source facts first
+    multi_facts = [f for f in facts if f.get("confidence") == "multi_source"]
+    if multi_facts:
+        fact_lines = [
+            f"{GRAY}Значения, подтверждённые несколькими источниками:"
+        ]
+        for f in multi_facts[:12]:
+            srcs = ", ".join(f["sources"])
+            fact_lines.append(
+                f"  {DARK_GRAY}• {SILVER}{f['field']}: {WHITE}{format_value(f['value'], 48)}  {DARK_GRAY}[{srcs}]"
+            )
+        print_box("ОБЪЕДИНЁННЫЕ ФАКТЫ", fact_lines, width=w)
+        print()
+
+    # Show divergent/conflicting values side-by-side without turning them into confirmed facts
+    if conflicts:
+        conflict_lines = [
+            f"{GRAY}Источники вернули разные значения (показаны рядом, не подтверждены как факт):"
+        ]
+        for c in conflicts[:12]:
+            parts = "  │  ".join(
+                f"{WHITE}{format_value(v['value'], 28)} {DARK_GRAY}({', '.join(v['sources'])})"
+                for v in c["values"]
+            )
+            conflict_lines.append(f"  {DARK_GRAY}• {SILVER}{c['field']}: {parts}")
+        print_box("НЕСОВПАДАЮЩИЕ ДАННЫЕ", conflict_lines, width=w)
+        print()
 
     for item in results:
         status = item.get("status", "error")
@@ -282,16 +403,20 @@ def render_scan_results(category_title: str, target: str, results: list[dict[str
             continue
 
         if status == "ok":
-            badge = f"{BADGE_ACTIVE} OK {RESET}{BG_BLACK}"
+            badge = f"{BADGE_ACTIVE} НАЙДЕНО {RESET}{BG_BLACK}"
         elif status == "not_found":
-            badge = f"{BADGE_MUTED} EMPTY {RESET}{BG_BLACK}"
+            badge = f"{BADGE_MUTED} НЕТ ДАННЫХ {RESET}{BG_BLACK}"
         else:
-            badge = f"{BADGE_MUTED} ERR {RESET}{BG_BLACK}"
+            badge = f"{BADGE_MUTED} ОШИБКА {RESET}{BG_BLACK}"
 
         key_tag = f" {DARK_GRAY}[API: {key_name}]" if requires_key else f" {GRAY}[FREE]"
-        header_line = f"{badge} {WHITE}{BOLD}{source}{RESET}{BG_BLACK}{key_tag}"
+        ms_tag = f" {DARK_GRAY}· {item['duration_ms']} мс" if isinstance(item.get("duration_ms"), int) else ""
+        header_line = f"{badge} {WHITE}{BOLD}{source}{RESET}{BG_BLACK}{key_tag}{ms_tag}"
 
-        body_lines: list[str] = [header_line, hline(inner, "─", CHARCOAL)]
+        body_lines: list[str] = [header_line]
+        if item.get("url"):
+            body_lines.append(f"{DARK_GRAY}URL: {GRAY}{sanitize_single_line(str(item['url']))[: max(30, inner - 6)]}")
+        body_lines.append(hline(inner, "─", CHARCOAL))
         data = item.get("data")
         error_msg = item.get("error")
 
@@ -304,7 +429,7 @@ def render_scan_results(category_title: str, target: str, results: list[dict[str
                     for sub in v[:15]:
                         body_lines.append(_format_record_row(sub, inner))
                     if len(v) > 15:
-                        body_lines.append(f"  {GRAY}… и ещё {len(v) - 15} (см. полный экспорт JSON)")
+                        body_lines.append(f"  {GRAY}… и ещё {len(v) - 15} (см. полный экспорт JSON/HTML)")
                 elif isinstance(v, list) and len(v) > 4:
                     body_lines.append(f"{SILVER}{k}: {WHITE}{len(v)} шт.")
                     chunk = ", ".join(sanitize_single_line(str(x)) for x in v[:15])
@@ -320,14 +445,14 @@ def render_scan_results(category_title: str, target: str, results: list[dict[str
         print_box(source, body_lines, width=w)
         print()
 
-    skipped = [r for r in results if r.get("status") == "no_key"]
+    skipped = [r for r in checks if r.get("status") == "no_key"]
     if skipped:
         skip_lines = [
-            f"{GRAY}Следующие API-инструменты пропущены (добавьте ключ во вкладке [9] API Ключи):"
+            f"{GRAY}Пропущенные источники (добавьте ключ в разделе [6] API-ключи):"
         ]
         for s in skipped:
             skip_lines.append(
                 f"  {DARK_GRAY}• {SILVER}{s['source']:<24} {DARK_GRAY}→  {GRAY}{s.get('key_name', '')}"
             )
-        print_box("ДОПОЛНИТЕЛЬНЫЕ API (ТРЕБУЕТСЯ КЛЮЧ)", skip_lines, width=w)
+        print_box("ОГРАНИЧЕНИЯ · НУЖЕН API-КЛЮЧ", skip_lines, width=w)
         print()

@@ -1,21 +1,31 @@
-"""Tab 6: Automated Google Dorks OSINT module."""
+"""Automated Google Dorks OSINT module."""
 
 from __future__ import annotations
 
 import asyncio
 import html
 import re
+import time
 from typing import Any
-from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse, urlsplit
 
 import aiohttp
 
 from losint.config import Config
-from losint.modules.base import DEFAULT_TIMEOUT, fetch_json, make_result, no_key_result, run_tasks
+from losint.modules.domain import normalize_domain
+from losint.modules.base import (
+    DEFAULT_TIMEOUT,
+    SourceTask,
+    fetch_json_ex,
+    format_api_error,
+    make_result,
+    no_key_result,
+    run_tasks,
+)
 
-_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{2,59})$")
 _PHONE_RE = re.compile(r"^\+?\d[\d\s\-()]{6,18}\d$")
-_DOMAIN_RE = re.compile(r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$")
+_DOMAIN_RE = re.compile(r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]{2,59})$")
 
 _DDG_LINK_RE = re.compile(
     r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
@@ -57,7 +67,7 @@ def build_dorks(target: str, preset: str = "1") -> list[tuple[str, str]]:
         ]
 
     if preset == "4":  # Домен / админки / конфиги
-        dom = t.lower().replace("https://", "").replace("http://", "").split("/")[0]
+        dom = normalize_domain(t) or t.lower()
         return [
             ("Поддомены", f"site:*.{dom} -www.{dom}"),
             ("Панели входа / админки", f"site:{dom} (inurl:admin OR inurl:login OR inurl:dashboard OR inurl:panel)"),
@@ -95,7 +105,6 @@ def build_dorks(target: str, preset: str = "1") -> list[tuple[str, str]]:
             ("Документы", f"site:{dom} (filetype:pdf OR filetype:docx OR filetype:xlsx)"),
         ]
 
-    # General (username / full name)
     return [
         ("Точное совпадение", f'"{t}"'),
         ("Соцсети", f'"{t}" (site:t.me OR site:vk.com OR site:instagram.com OR site:x.com OR site:reddit.com)'),
@@ -127,36 +136,59 @@ async def _ddg_dork_search(
         ),
         "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
     }
+    started = time.perf_counter()
 
-    async def _run_one(label: str, query: str) -> list[dict[str, str]]:
+    async def _run_one(label: str, query: str) -> tuple[list[dict[str, str]], str | None]:
         try:
             async with session.post(
                 "https://html.duckduckgo.com/html/",
                 data={"q": query},
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=10),
+                timeout=aiohttp.ClientTimeout(total=10, connect=5),
             ) as resp:
+                if resp.status in (202, 403, 429):
+                    return [], f"HTTP {resp.status} — DuckDuckGo ограничил авто-поиск (капча/лимит)"
                 if resp.status != 200:
-                    return []
+                    return [], f"HTTP {resp.status}"
                 body = await resp.text(errors="replace")
+                lower = body.lower()
+                if "anomaly.js" in lower or "captcha" in lower or "botnet" in lower:
+                    return [], "DuckDuckGo запросил капчу при автоматическом поиске"
                 found: list[dict[str, str]] = []
                 for href, raw_title in _DDG_LINK_RE.findall(body)[:4]:
                     url = _extract_ddg_url(href)
                     title = html.unescape(_TAG_RE.sub("", raw_title)).strip()
                     if url.startswith("http") and title:
                         found.append({"title": f"[{label}] {title}", "link": url})
-                return found
-        except Exception:
-            return []
+                return found, None
+        except asyncio.TimeoutError:
+            return [], "Превышено время ожидания (timeout)"
+        except Exception as exc:
+            return [], f"Сетевая ошибка ({type(exc).__name__})"
 
     batches = await asyncio.gather(*[_run_one(lbl, q) for lbl, q in dorks])
+    elapsed = int((time.perf_counter() - started) * 1000)
     seen: set[str] = set()
     hits: list[dict[str, str]] = []
-    for batch in batches:
-        for item in batch:
+    errors: list[str] = []
+    for found_list, err in batches:
+        if err and err not in errors:
+            errors.append(err)
+        for item in found_list:
             if item["link"] not in seen:
                 seen.add(item["link"])
                 hits.append(item)
+
+    if not hits and errors:
+        return make_result(
+            "Авто-поиск по доркам (DuckDuckGo)",
+            "error",
+            data={"Выполнено запросов": len(dorks), "Найдено ссылок": 0, "Найденные результаты": []},
+            error=f"{errors[0]}. Откройте готовые ссылки Google вручную.",
+            url="https://html.duckduckgo.com/html/",
+            raw={"errors": errors},
+            duration_ms=elapsed,
+        )
 
     return make_result(
         "Авто-поиск по доркам (DuckDuckGo)",
@@ -166,7 +198,10 @@ async def _ddg_dork_search(
             "Найдено ссылок": len(hits),
             "Найденные результаты": hits,
         },
-        error=None if hits else "Авто-поиск не вернул ссылок (возможно капча/лимит; откройте готовые Google-ссылки ниже)",
+        error=None if hits else "Авто-поиск не вернул ссылок; откройте готовые Google-ссылки ниже",
+        url="https://html.duckduckgo.com/html/",
+        raw={"hits": hits, "errors": errors},
+        duration_ms=elapsed,
     )
 
 
@@ -177,23 +212,44 @@ async def _serpapi_dork_search(
 ) -> dict[str, Any]:
     key = cfg.get("SERPAPI_API_KEY")
     if not key:
-        return no_key_result("SerpAPI (Google Dorks)", "SERPAPI_API_KEY")
+        return no_key_result("SerpAPI (Google Dorks)", "SERPAPI_API_KEY", url="https://serpapi.com/")
 
     hits: list[dict[str, str]] = []
     seen: set[str] = set()
+    errors: list[str] = []
+    started = time.perf_counter()
 
     for label, query in dorks[:3]:
-        status, data, _ = await fetch_json(
+        out = await fetch_json_ex(
             session,
             "https://serpapi.com/search.json",
             params={"engine": "google", "q": query, "num": 5, "api_key": key},
         )
-        if status == 200 and isinstance(data, dict):
-            for r in (data.get("organic_results") or [])[:5]:
+        if out.status == 200 and isinstance(out.payload, dict):
+            for r in (out.payload.get("organic_results") or [])[:5]:
                 link = r.get("link") or ""
                 if link and link not in seen:
                     seen.add(link)
                     hits.append({"title": f"[{label}] {r.get('title', '')}", "link": link})
+        else:
+            msg = format_api_error(out.status, out.error, key_name="SERPAPI_API_KEY", requires_key=True, retry_after=out.retry_after)
+            if msg not in errors:
+                errors.append(msg)
+            if out.status in (401, 403, 429):
+                break
+
+    elapsed = int((time.perf_counter() - started) * 1000)
+    if not hits and errors:
+        return make_result(
+            "SerpAPI (Google Dorks)",
+            "error",
+            error=errors[0],
+            requires_key=True,
+            key_name="SERPAPI_API_KEY",
+            url="https://serpapi.com/search.json",
+            raw={"errors": errors},
+            duration_ms=elapsed,
+        )
 
     return make_result(
         "SerpAPI (Google Dorks)",
@@ -202,7 +258,80 @@ async def _serpapi_dork_search(
         error=None if hits else "В Google по данным доркам ничего не найдено",
         requires_key=True,
         key_name="SERPAPI_API_KEY",
+        url="https://serpapi.com/search.json",
+        raw={"hits": hits},
+        duration_ms=elapsed,
     )
+
+
+def _sanitize_search_matches(hits: list[dict[str, str]]) -> list[dict[str, str]]:
+    matches: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for hit in hits:
+        title = hit.get("title")
+        link = hit.get("link")
+        if not isinstance(title, str) or not title.strip() or not isinstance(link, str) or link in seen:
+            continue
+        try:
+            url = urlsplit(link)
+        except ValueError:
+            continue
+        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+            continue
+        seen.add(link)
+        matches.append({"title": title[:200], "url": link})
+    return matches
+
+
+async def search_public_mentions(phrases: list[str], cfg: Config) -> dict[str, Any]:
+    """Search public web mentions via DuckDuckGo (and SerpAPI fallback), preserving error states."""
+    links: list[dict[str, str]] = []
+    for index, query in enumerate(phrases, start=1):
+        encoded = quote_plus(query)
+        suffix = f" · запрос {index}" if len(phrases) > 1 else ""
+        links.extend([
+            {"title": f"Google{suffix}", "url": f"https://www.google.com/search?q={encoded}"},
+            {"title": f"DuckDuckGo{suffix}", "url": f"https://duckduckgo.com/?q={encoded}"},
+        ])
+    queries = [(f"Запрос {index}", query) for index, query in enumerate(phrases, start=1)]
+    source = "DuckDuckGo"
+    ddg_error: str | None = None
+    serp_error: str | None = None
+
+    async with aiohttp.ClientSession(timeout=DEFAULT_TIMEOUT) as session:
+        ddg_res = await _ddg_dork_search(session, queries)
+        if ddg_res.get("status") == "error":
+            ddg_error = str(ddg_res.get("error") or "")
+        matches = _sanitize_search_matches((ddg_res.get("data") or {}).get("Найденные результаты", []))
+
+        if not matches and cfg.has("SERPAPI_API_KEY"):
+            source = "Google через SerpAPI"
+            serp_res = await _serpapi_dork_search(session, queries, cfg)
+            if serp_res.get("status") == "error":
+                serp_error = str(serp_res.get("error") or "")
+            matches = _sanitize_search_matches((serp_res.get("data") or {}).get("Результаты", []))
+
+    if matches:
+        status = "ok"
+        summary = f"{source} · запросов — {len(phrases)} · ссылок из выдачи — {len(matches)}."
+        err_msg = None
+    elif serp_error or ddg_error:
+        status = "error"
+        err_msg = serp_error or ddg_error
+        summary = f"{err_msg} Откройте готовые ссылки ниже для ручной проверки."
+    else:
+        status = "not_found"
+        err_msg = None
+        summary = "Автоматический поиск не вернул ссылок. Тот же запрос можно открыть вручную."
+
+    return {
+        "status": status,
+        "error": err_msg,
+        "mentions": summary,
+        "matches": matches,
+        "links": links,
+        "queries": phrases,
+    }
 
 
 async def investigate_dorks(raw_target: str, cfg: Config, preset: str = "1") -> list[dict[str, Any]]:
@@ -220,22 +349,26 @@ async def investigate_dorks(raw_target: str, cfg: Config, preset: str = "1") -> 
         for label, query in dorks
     ]
 
-    generated_res = make_result(
-        "Сгенерированные Google Dorks",
-        "ok",
-        data={
-            "Тип цели": detect_target_kind(target),
-            "Всего дорков": len(google_links),
-            "Готовые ссылки": google_links,
-        },
-    )
-
-    async with aiohttp.ClientSession(timeout=DEFAULT_TIMEOUT) as session:
-        async_results = await run_tasks(
-            [
-                _ddg_dork_search(session, dorks),
-                _serpapi_dork_search(session, dorks, cfg),
-            ]
+    async def _generated() -> dict[str, Any]:
+        return make_result(
+            "Сгенерированные Google Dorks",
+            "ok",
+            data={
+                "Тип цели": detect_target_kind(target),
+                "Всего дорков": len(google_links),
+                "Готовые ссылки": google_links,
+            },
+            url=google_links[0]["url"] if google_links else "",
+            raw={"dorks": google_links},
         )
 
-    return [generated_res, *async_results]
+    async with aiohttp.ClientSession(timeout=DEFAULT_TIMEOUT) as session:
+        return await run_tasks(
+            [
+                SourceTask("Сгенерированные Google Dorks", _generated),
+                SourceTask("Авто-поиск по доркам (DuckDuckGo)", lambda: _ddg_dork_search(session, dorks)),
+                SourceTask("SerpAPI (Google Dorks)", lambda: _serpapi_dork_search(session, dorks, cfg)),
+            ],
+            stage="dorks",
+            target=target,
+        )

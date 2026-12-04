@@ -79,7 +79,7 @@ def handle_ai_settings(cfg: Config) -> bool:
 
 
 async def handle_ai_chat(cfg: Config) -> None:
-    print_header("ВКЛАДКА [8] · ЧАТ С ИИ", *cfg.counts())
+    print_header("ВКЛАДКА [5] · ЧАТ С ИИ", *cfg.counts())
     while True:
         try:
             connection = active_connection(cfg)
