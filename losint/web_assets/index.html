@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="losint-token" content="{{token}}">
+  <title>LOsint · Поиск</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/search.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <span class="wordmark"><span aria-hidden="true">›_</span> LOsint</span>
+      <nav class="topbar-actions" aria-label="Режим работы">
+        <button id="open-search" type="button" aria-pressed="true">Поиск</button>
+        <button id="open-chat" type="button" aria-pressed="false" disabled>Чат с ИИ</button>
+      </nav>
+      <button id="open-settings" class="secondary" type="button" disabled>Настройки</button>
+    </div>
+  </header>
+  <main>
+    <div id="search-view">
+      <div class="hero">
+        <h1 class="page-title" tabindex="-1">Поиск</h1>
+        <div class="brand-art" aria-hidden="true">
+          <span class="logo">{{logo}}</span>
+        </div>
+      </div>
+      <div class="search-panel">
+        <div id="categories" role="group" aria-label="Категория поиска" class="categories"></div>
+        <form id="search-form" role="search">
+          <label id="target-label" class="sr-only" for="target">Поисковый запрос</label>
+          <div class="search-field">
+            <span class="search-icon" aria-hidden="true"></span>
+            <input id="target" type="search" maxlength="512" autocomplete="off" spellcheck="false"
+              aria-describedby="instruction" required disabled>
+            <button id="search-button" class="primary" type="submit" disabled>Найти</button>
+          </div>
+          <p id="instruction" class="hint"></p>
+        </form>
+        <p id="search-status" class="notice" role="status"></p>
+      </div>
+      <section id="report" aria-labelledby="result-title" hidden>
+        <div class="report-header">
+          <h2 id="result-title">Результаты</h2>
+          <button id="save-report" class="secondary" type="button">Сохранить JSON</button>
+        </div>
+        <p id="export-status" class="notice" role="status"></p>
+        <div id="results"></div>
+      </section>
+    </div>
+    <section id="chat-view" class="chat-view" aria-labelledby="chat-title" hidden>
+      <div class="report-header">
+        <h1 id="chat-title" class="page-title" tabindex="-1">Чат с ИИ</h1>
+        <button id="clear-chat" class="secondary" type="button" disabled>Очистить чат</button>
+      </div>
+      <p id="chat-provider" class="hint"></p>
+      <div id="chat-setup" class="chat-setup" hidden>
+        <button id="open-ai-settings" class="primary" type="button">Подключить ИИ</button>
+      </div>
+      <div id="chat-log" class="chat-log" role="log" aria-label="Переписка"></div>
+      <form id="chat-form" hidden>
+        <label for="chat-message">Сообщение</label>
+        <textarea id="chat-message" rows="3" maxlength="1800" required disabled
+          placeholder="Проверь номер или найди публичные упоминания по имени"></textarea>
+        <div class="chat-actions">
+          <p id="chat-status" class="notice" role="status"></p>
+          <kbd class="chat-shortcut" aria-hidden="true">Ctrl + Enter</kbd>
+          <button id="send-chat" type="submit" class="primary" disabled>Отправить</button>
+        </div>
+      </form>
+    </section>
+  </main>
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <div class="report-header dialog-header">
+      <h2 id="settings-title">Настройки</h2>
+      <button type="button" class="secondary" id="close-settings">Закрыть</button>
+    </div>
+    <details class="settings-section" id="key-settings" name="settings-panel" open>
+      <summary>API-ключи поиска</summary>
+      <form id="key-form">
+        <label for="key-service">Сервис</label>
+        <select id="key-service"></select>
+        <p class="hint"><span id="key-state"></span> · <a id="key-link" target="_blank" rel="noreferrer">Получить ключ</a></p>
+        <label for="osint-key">Новый API-ключ</label>
+        <input id="osint-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096">
+        <p id="key-status" class="notice" role="status"></p>
+        <div class="dialog-actions">
+          <button type="button" class="secondary" id="remove-osint-key">Удалить ключ</button>
+          <button type="submit" class="primary" id="save-osint-key">Сохранить ключ</button>
+        </div>
+      </form>
+    </details>
+    <details class="settings-section" id="ai-settings" name="settings-panel">
+      <summary>Подключение ИИ</summary>
+      <form id="ai-form">
+        <label for="ai-provider">Провайдер</label>
+        <select id="ai-provider"></select>
+        <p id="ai-endpoint" class="hint"></p>
+        <div id="custom-endpoint" hidden>
+          <label for="ai-base-url">Базовый API URL</label>
+          <input id="ai-base-url" type="url" maxlength="400" spellcheck="false" placeholder="https://api.example.com/v1">
+        </div>
+        <label for="ai-model">Имя модели</label>
+        <input id="ai-model" type="text" maxlength="200" autocomplete="off" spellcheck="false" required>
+        <label for="ai-key">API-ключ провайдера</label>
+        <input id="ai-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096">
+        <p id="ai-key-state" class="hint"></p>
+        <p id="ai-status" class="notice" role="status"></p>
+        <div class="dialog-actions">
+          <button type="button" class="secondary" id="remove-ai-key">Удалить ключ</button>
+          <button type="button" class="secondary" id="test-ai">Проверить подключение</button>
+          <button type="submit" class="primary" id="save-ai">Сохранить и выбрать</button>
+        </div>
+      </form>
+    </details>
+    <details class="settings-section" name="settings-panel">
+      <summary>Экспорт JSON</summary>
+      <form id="settings-form">
+        <label for="directory">Папка для JSON</label>
+        <input id="directory" type="text" spellcheck="false" autocomplete="off" maxlength="4096"
+          aria-describedby="directory-hint">
+        <p class="hint" id="directory-hint">Пустое поле возвращает папку exports.</p>
+        <p id="settings-status" class="notice" role="status"></p>
+        <div class="dialog-actions">
+          <button type="submit" class="primary" id="save-settings">Сохранить</button>
+        </div>
+      </form>
+    </details>
+  </dialog>
+</body>
+</html>
