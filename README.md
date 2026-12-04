@@ -57,3 +57,9 @@ LOsint запускает подходящую проверку или публ�
 
 - Telegram — [@etfry](https://t.me/etfry)
 - Proton Mail — [shermankolol@pm.me](mailto:shermankolol@pm.me)
+
+## Донаты
+
+- **Ethereum:** `0xc68A28E292e24B3CF4CF363e64Ea669B59f0c27d`
+- **Solana:** `AAs5ZRQoZyw3RJGq8h1FPvAWoPfMF8yeZNFRgYja6MUZ`
+- **Tron:** `TRDeNXbYbHTMFZTroR8n6WMWZJrgwvdu25`
